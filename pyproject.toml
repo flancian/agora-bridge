@@ -29,7 +29,7 @@ twitter = [
     "cachetools>=5.2.0",
 ]
 bluesky = [
-    "atproto==0.0.65",
+    "atproto>=0.0.75",
 ]
 matrix = [
     # Assuming maubot is the key dependency.

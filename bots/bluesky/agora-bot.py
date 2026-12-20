@@ -9,9 +9,11 @@ import subprocess
 import urllib
 import yaml
 from datetime import datetime, timedelta, timezone
+from types import SimpleNamespace
 
 # #go https://github.com/MarshalX/atproto
 from atproto import Client, client_utils, models
+from pydantic import ValidationError
 
 parser = argparse.ArgumentParser(description='Agora Bot for Bluesky (atproto).')
 parser.add_argument('--config', dest='config', type=argparse.FileType('r'), required=True, help='The path to agora-bot.yaml, see agora-bot.yaml.example.')
@@ -387,6 +389,36 @@ class AgoraBot(object):
         except Exception as e:
             L.error(f"Error checking notifications: {e}")
 
+    def fetch_author_feed_items(self, actor, limit=100):
+        """Fetch an author's feed, falling back to raw JSON if atproto Pydantic validation fails on unknown lexicon types."""
+        try:
+            feed_response = self.client.get_author_feed(actor=actor, limit=limit)
+            return feed_response.feed
+        except ValidationError as e:
+            L.warning(f"Pydantic validation error fetching feed for {actor} (likely new Bluesky lexicon type); falling back to raw query: {e}")
+            params = models.AppBskyFeedGetAuthorFeed.Params(actor=actor, limit=limit)
+            raw_resp = self.client.app.bsky.feed._client.invoke_query(
+                'app.bsky.feed.getAuthorFeed', params=params
+            )
+            raw_feed = raw_resp.content.get('feed', []) if isinstance(raw_resp.content, dict) else []
+            items = []
+            for entry in raw_feed:
+                p = entry.get('post') or {}
+                rec = p.get('record') or {}
+                author = p.get('author') or {}
+                post = SimpleNamespace(
+                    uri=p.get('uri'),
+                    cid=p.get('cid'),
+                    indexed_at=p.get('indexedAt'),
+                    author=SimpleNamespace(handle=author.get('handle', '')),
+                    record=SimpleNamespace(
+                        text=rec.get('text', ''),
+                        created_at=rec.get('createdAt'),
+                    ),
+                )
+                items.append(SimpleNamespace(post=post))
+            return items
+
     def catch_up(self):
         cutoff_date = datetime.now(timezone.utc) - timedelta(days=args.catch_up_days)
 
@@ -403,7 +435,7 @@ class AgoraBot(object):
             
             try:
                 # Use get_author_feed (AppView) instead of listRecords (PDS) for better federation support
-                feed_response = self.client.get_author_feed(actor=mutual_did, limit=100)
+                feed_items = self.fetch_author_feed_items(actor=mutual_did, limit=100)
             except Exception as e:
                 # Handle "Could not find repo" or other 400 errors gracefully
                 if 'status_code=400' in str(e) or 'Could not find repo' in str(e):
@@ -412,7 +444,7 @@ class AgoraBot(object):
                     L.error(f"Error fetching feed for {handle} ({mutual_did}): {e}")
                 continue
 
-            for item in feed_response.feed:
+            for item in feed_items:
                 post = item.post
                 record = post.record # This is the actual post data (text, createdAt)
                 uri = post.uri

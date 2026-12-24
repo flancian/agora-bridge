@@ -35,6 +35,12 @@ FOLLOW_SAFETY_RATIO = 0.9
 FOLLOW_SAFETY_MARGIN = 5
 MIN_FOLLOWS_FOR_SAFETY_CHECK = 10
 
+# Caching & tiered polling constants
+FOLLOW_CACHE_TTL = 900        # Refresh followers/follows every 15 minutes
+COLD_BATCH_SIZE = 25          # Number of dormant/cold mutuals to poll per cycle
+STEADY_STATE_LIMIT = 20       # Posts to fetch per user after initial catch-up
+LOG_HANDLE_RE = re.compile(r'@\[\[(.*?)\]\]')
+
 logging.basicConfig()
 L = logging.getLogger('agora-bot')
 if args.verbose:
@@ -72,6 +78,46 @@ class AgoraBot(object):
 
         self.me = self.client.resolve_handle(self.config['user'])
         self.last_reply_time = 0
+
+        # Caches to avoid redundant paginated API calls every cycle
+        self._followers_cache = None
+        self._followers_cache_time = 0
+        self._follows_cache = None
+        self._follows_cache_time = 0
+        self._follower_profiles = {}
+        self._last_prune_time = 0
+
+        # Tiered polling state (Hot = active/opted-in users polled every cycle; Cold = rotated)
+        self._hot_dids = set()
+        self._hot_handles = self._seed_hot_handles()
+        self._caught_up_dids = set()
+        self._cold_cursor = 0
+
+    def _seed_hot_handles(self):
+        """Scan existing stream logs once at startup to identify active Agora users."""
+        handles = set()
+        if not args.output_dir:
+            return handles
+        bot_stream_dir = os.path.join(args.output_dir, self.config['user'])
+        if not os.path.isdir(bot_stream_dir):
+            return handles
+        try:
+            for fname in os.listdir(bot_stream_dir):
+                if not fname.endswith('.md'):
+                    continue
+                fpath = os.path.join(bot_stream_dir, fname)
+                try:
+                    with open(fpath, 'r', errors='ignore') as f:
+                        for line in f:
+                            m = LOG_HANDLE_RE.search(line)
+                            if m:
+                                handles.add(m.group(1).lower())
+                except OSError:
+                    continue
+            L.info(f"Seeded {len(handles)} active (hot-tier) handles from stream logs.")
+        except OSError as e:
+            L.warning(f"Could not scan stream dir for hot handles: {e}")
+        return handles
 
     def login(self):
         # Try to load existing session
@@ -194,7 +240,11 @@ class AgoraBot(object):
         else:
             L.info(f'Skipping replying due to dry_run. Pass --write to actually write.')
 
-    def get_followers(self):
+    def get_followers(self, max_age=FOLLOW_CACHE_TTL):
+        now = time.time()
+        if self._followers_cache is not None and (now - self._followers_cache_time < max_age):
+            return self._followers_cache
+
         L.info("Fetching followers...")
         followers = []
         cursor = None
@@ -214,9 +264,16 @@ class AgoraBot(object):
                 L.error(f"Error fetching followers page: {e}")
                 return None
         L.info(f"Finished fetching {len(followers)} followers.")
+        self._followers_cache = followers
+        self._followers_cache_time = now
+        self._follower_profiles = {f.did: f for f in followers}
         return followers
 
-    def get_follows(self):
+    def get_follows(self, max_age=FOLLOW_CACHE_TTL):
+        now = time.time()
+        if self._follows_cache is not None and (now - self._follows_cache_time < max_age):
+            return self._follows_cache
+
         L.info("Fetching follows...")
         follows = []
         cursor = None
@@ -236,6 +293,8 @@ class AgoraBot(object):
                 L.error(f"Error fetching follows page: {e}")
                 return None
         L.info(f"Finished fetching {len(follows)} follows.")
+        self._follows_cache = follows
+        self._follows_cache_time = now
         return follows
 
     def get_mutuals(self):
@@ -268,19 +327,28 @@ class AgoraBot(object):
 
         L.info(f"Checking {len(followers)} followers for follow-back candidates...")
         
+        followed_any = False
         for follower in followers:
             if follower.did in mutuals:
-                L.info(f'-> We already follow {follower.handle}')
+                L.debug(f'-> We already follow {follower.handle}')
             else:
                 L.info(f'-> Trying to follow back {follower.handle}')
                 try:
                     self.client.follow(follower.did)
                     # Add to local mutuals (best effort)
                     mutuals[follower.did] = follower.handle
+                    followed_any = True
                 except Exception as e:
                     L.error(f"Error following {follower.handle}: {e}")
+        if followed_any:
+            self._follows_cache_time = 0
 
     def prune_follows(self):
+        now = time.time()
+        if now - self._last_prune_time < FOLLOW_CACHE_TTL:
+            return
+        self._last_prune_time = now
+
         followers = self.get_followers()
         follows = self.get_follows()
         
@@ -327,6 +395,7 @@ class AgoraBot(object):
                         # For unfollowing, we need the URI of the 'follow' record.
                         if follow.viewer and follow.viewer.following:
                             self.client.delete_follow(follow.viewer.following)
+                            self._follows_cache_time = 0
                             L.info(f"Successfully unfollowed {follow.handle}")
                             # Sleep a bit to be nice to the API
                             time.sleep(1.0)
@@ -338,14 +407,38 @@ class AgoraBot(object):
                 else:
                     L.info(f"[Dry Run] Would unfollow {follow.handle}")
 
-    def has_opted_in(self, did):
-        # Check if the user has opted in to advanced features (like hashtags) via their bio.
+    def is_mentioned_in(self, handle, node):
+        """Check if a user handle is logged in a given Agora node (e.g. 'opt in' or 'opt out'), matching Mastodon bot."""
+        if not args.output_dir or not handle:
+            return False
+        if '/' in node:
+            node = os.path.split(node)[-1]
+        filename = os.path.join(args.output_dir, self.config['user'], node + '.md')
         try:
-            profile = self.client.get_profile(did)
-            if profile.description and ('#agora' in profile.description.lower() or '[[agora]]' in profile.description.lower()):
-                return True
-        except Exception as e:
-            L.warning(f"Could not fetch profile for {did}: {e}")
+            with open(filename, 'r', errors='ignore') as note:
+                return f'[[{handle}]]' in note.read()
+        except FileNotFoundError:
+            return False
+
+    def has_opted_in(self, did, handle=None):
+        """Check if the user has opted in to hashtag handling via [[opt in]] node or bio (#agora / [[agora]])."""
+        if handle and self.is_mentioned_in(handle, 'opt out'):
+            return False
+        if handle and self.is_mentioned_in(handle, 'opt in'):
+            return True
+
+        # Prefer already-cached ProfileView from get_followers() to avoid N get_profile() API calls.
+        profile = self._follower_profiles.get(did)
+        if profile is None:
+            try:
+                profile = self.client.get_profile(did)
+            except Exception as e:
+                L.warning(f"Could not fetch profile for {did}: {e}")
+                return False
+
+        desc = getattr(profile, 'description', None)
+        if desc and ('#agora' in desc.lower() or '[[agora]]' in desc.lower()):
+            return True
         return False
 
     def check_notifications(self):
@@ -368,7 +461,7 @@ class AgoraBot(object):
                             help_msg = (
                                 "I am an Agora Bot. I bridge your knowledge to the Agora.\n"
                                 "- I reply to [[wikilinks]] if you follow me.\n"
-                                "- I reply to #hashtags if you verify by adding #agora to your bio."
+                                "- I reply to #hashtags if you post [[opt in]] or add #agora to your bio (post [[opt out]] to disable)."
                             )
                             # Reply to the mention
                             try:
@@ -416,7 +509,7 @@ class AgoraBot(object):
                         created_at=rec.get('createdAt'),
                     ),
                 )
-                items.append(SimpleNamespace(post=post))
+                items.append(SimpleNamespace(post=post, reason=entry.get('reason')))
             return items
 
     def catch_up(self):
@@ -427,15 +520,41 @@ class AgoraBot(object):
             L.warning("Skipping catch_up due to incomplete mutuals list.")
             return
 
-        # Iterate over items (did, handle)
-        for mutual_did, handle in mutuals.items():
-            L.info(f'-> Processing posts by {handle} ({mutual_did})...')
-            
-            opted_in = self.has_opted_in(mutual_did)
-            
+        # Partition mutuals into Hot (active/opted-in, polled every cycle) and Cold (rotated in batches).
+        hot_mutuals = []
+        cold_mutuals = []
+        for did, handle in mutuals.items():
+            opted_in = self.has_opted_in(did, handle)
+            if did in self._hot_dids or handle.lower() in self._hot_handles or opted_in:
+                hot_mutuals.append((did, handle, opted_in))
+            else:
+                cold_mutuals.append((did, handle, opted_in))
+
+        # Select rotating slice of cold mutuals for this cycle
+        cold_slice = []
+        if cold_mutuals:
+            start = self._cold_cursor % len(cold_mutuals)
+            end = start + COLD_BATCH_SIZE
+            if end <= len(cold_mutuals):
+                cold_slice = cold_mutuals[start:end]
+            else:
+                cold_slice = cold_mutuals[start:] + cold_mutuals[:end - len(cold_mutuals)]
+            self._cold_cursor = end % len(cold_mutuals)
+
+        to_poll = hot_mutuals + cold_slice
+        L.info(
+            f"Polling {len(to_poll)} mutuals this cycle "
+            f"({len(hot_mutuals)} hot, {len(cold_slice)}/{len(cold_mutuals)} cold)."
+        )
+
+        for mutual_did, handle, opted_in in to_poll:
+            is_initial = mutual_did not in self._caught_up_dids
+            fetch_limit = 100 if is_initial else STEADY_STATE_LIMIT
+            L.info(f'-> Processing posts by {handle} ({mutual_did}, limit={fetch_limit}, opted_in={opted_in})...')
+
             try:
                 # Use get_author_feed (AppView) instead of listRecords (PDS) for better federation support
-                feed_items = self.fetch_author_feed_items(actor=mutual_did, limit=100)
+                feed_items = self.fetch_author_feed_items(actor=mutual_did, limit=fetch_limit)
             except Exception as e:
                 # Handle "Could not find repo" or other 400 errors gracefully
                 if 'status_code=400' in str(e) or 'Could not find repo' in str(e):
@@ -444,7 +563,13 @@ class AgoraBot(object):
                     L.error(f"Error fetching feed for {handle} ({mutual_did}): {e}")
                 continue
 
+            self._caught_up_dids.add(mutual_did)
+
             for item in feed_items:
+                # Skip reposts unless the user has explicitly opted in (matching Mastodon bot)
+                if getattr(item, 'reason', None) is not None and not opted_in:
+                    continue
+
                 post = item.post
                 record = post.record # This is the actual post data (text, createdAt)
                 uri = post.uri
@@ -478,6 +603,8 @@ class AgoraBot(object):
                     all_entities += hashtags
                 
                 if all_entities:
+                    # Promote user to hot tier since they actively use Agora patterns
+                    self._hot_dids.add(mutual_did)
                     entities = uniq(all_entities)
                     L.info(f'\nSaw entities at {uri} ({timestamp_str}):\n{record.text}\n')
                     msg = self.build_reply(entities)
